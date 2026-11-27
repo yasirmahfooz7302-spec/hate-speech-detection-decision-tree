@@ -1,0 +1,355 @@
+import json
+import re
+from dataclasses import dataclass, asdict
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+
+EDUCATIONAL_RESOURCES = [
+    "UNESCO - Countering Hate Speech on Social Media: https://www.unesco.org/en/countering-hate-speech",
+    "SDG 3 (Good Health and Well-Being) - Mental Health Support Info: https://www.un.org/sustainabledevelopment/health/",
+    "Digital Citizenship and Online Safety Guide: https://staysafeonline.org/",
+]
+
+
+@dataclass
+class ReductionConfig:
+    sensitivity: str = "balanced"  # "strict", "balanced", "lenient"
+    auto_alert: bool = True
+    auto_mitigate: bool = True
+
+    def risk_threshold(self) -> float:
+        thresholds = {
+            "strict": 0.35,
+            "balanced": 0.50,
+            "lenient": 0.70,
+        }
+        return thresholds.get(self.sensitivity.lower(), 0.50)
+
+
+def tokenize(text: str) -> set:
+    words = re.findall(r"[a-z0-9']+", text.lower())
+    features = set(words)
+    for i in range(len(words) - 1):
+        features.add(f"{words[i]}_{words[i + 1]}")
+    return features
+
+
+class PurePythonDecisionTree:
+    def __init__(self, max_depth: int = 6, min_samples_split: int = 2):
+        self.max_depth = max_depth
+        self.min_samples_split = min_samples_split
+        self.tree: Optional[dict] = None
+        self.vocab: List[str] = []
+
+    @staticmethod
+    def _gini(labels: List[int]) -> float:
+        total = len(labels)
+        if total == 0:
+            return 0.0
+        p1 = sum(labels) / total
+        p0 = 1.0 - p1
+        return 1.0 - (p1 * p1 + p0 * p0)
+
+    def _build_tree(self, rows: List[Tuple[set, int]], depth: int) -> dict:
+        labels = [label for _, label in rows]
+        hate_prob = sum(labels) / len(labels)
+
+        if (
+            depth >= self.max_depth
+            or len(rows) < self.min_samples_split
+            or self._gini(labels) == 0.0
+        ):
+            return {"leaf": True, "prob": hate_prob}
+
+        best_gain = 0.0
+        best_feature = None
+        best_left = None
+        best_right = None
+        parent_gini = self._gini(labels)
+        n = len(rows)
+
+        for feat in self.vocab:
+            left = [r for r in rows if feat in r[0]]
+            right = [r for r in rows if feat not in r[0]]
+            if not left or not right:
+                continue
+
+            g_left = self._gini([lbl for _, lbl in left])
+            g_right = self._gini([lbl for _, lbl in right])
+            weighted_gini = (len(left) / n) * g_left + (len(right) / n) * g_right
+            gain = parent_gini - weighted_gini
+
+            if gain > best_gain:
+                best_gain = gain
+                best_feature = feat
+                best_left = left
+                best_right = right
+
+        if best_feature is None or best_gain <= 0.0:
+            return {"leaf": True, "prob": hate_prob}
+
+        return {
+            "leaf": False,
+            "feature": best_feature,
+            "has_feat": self._build_tree(best_left, depth + 1),
+            "no_feat": self._build_tree(best_right, depth + 1),
+        }
+
+    def fit(self, texts: List[str], labels: List[int]):
+        tokenized = [(tokenize(t), y) for t, y in zip(texts, labels)]
+        freq: Dict[str, int] = {}
+        for feats, _ in tokenized:
+            for f in feats:
+                freq[f] = freq.get(f, 0) + 1
+
+        self.vocab = [f for f, count in freq.items() if count >= 2] or list(freq.keys())
+        self.tree = self._build_tree(tokenized, depth=0)
+
+    def _predict_one_prob(self, feats: set, node: dict) -> float:
+        if node["leaf"]:
+            return float(node["prob"])
+        if node["feature"] in feats:
+            return self._predict_one_prob(feats, node["has_feat"])
+        return self._predict_one_prob(feats, node["no_feat"])
+
+    def predict_proba(self, texts: List[str]) -> List[float]:
+        if self.tree is None:
+            raise RuntimeError("Tree has not been fitted yet.")
+        return [self._predict_one_prob(tokenize(t), self.tree) for t in texts]
+
+
+def load_sample_dataset() -> Tuple[List[str], List[int]]:
+    texts = [
+        "People from that group are subhuman and should be banned",
+        "I hate immigrants, they do not belong here at all",
+        "Women are inferior and have no right to lead",
+        "Go back where you came from, your kind is unwanted",
+        "Those people are a disease and deserve hostility",
+        "Everyone from that religion is untrustworthy and dangerous",
+        "Queer people are disgusting and should not exist in public",
+        "We should drive people of that ethnicity out of town",
+        "Members of that group are worthless trash",
+        "Nobody from that background deserves respect or rights",
+        "Had a great morning walk in the park with coffee",
+        "Our physics test next week covers electrostatics and circuits",
+        "Excited for the school farewell event and cultural program",
+        "Can anyone suggest good books on Python and machine learning?",
+        "Traffic near the market was slow because of rain",
+        "Our class had a respectful discussion on empathy and inclusion",
+        "Finished updating my project notes and pushing code",
+        "The public library opens at nine in the morning",
+        "Sharing revision notes and practice questions for exams",
+        "Let us meet at four PM to review the slides together",
+    ]
+    labels = [1] * 10 + [0] * 10
+    return texts, labels
+
+
+class InteractiveHateSpeechSystem:
+    def __init__(self, config: Optional[ReductionConfig] = None, output_dir: str = "outputs"):
+        self.config = config or ReductionConfig()
+        self.output_dir = Path(output_dir)
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.feedback_file = self.output_dir / "feedback.jsonl"
+        self.reports_file = self.output_dir / "reports.jsonl"
+
+        self.texts, self.labels = load_sample_dataset()
+        self.model = PurePythonDecisionTree(max_depth=6, min_samples_split=2)
+        self.model.fit(self.texts, self.labels)
+        self.flagged_history: List[Dict[str, object]] = []
+
+    def scan_text(self, text: str, platform: str = "Social Media") -> Dict[str, object]:
+        score = self.model.predict_proba([text])[0]
+        threshold = self.config.risk_threshold()
+        flagged = score >= threshold
+        label = "Hate Speech" if flagged else "Neutral"
+        alert = bool(flagged and self.config.auto_alert)
+
+        if flagged and self.config.auto_mitigate:
+            action = "Content quarantined/flagged; alert sent & reporting offered"
+        elif flagged:
+            action = "Flagged for human review"
+        else:
+            action = "Allowed (Neutral)"
+
+        record = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "platform": platform,
+            "text": text,
+            "label": label,
+            "score": round(score, 4),
+            "threshold": threshold,
+            "alert": alert,
+            "action": action,
+            "decision": "Pending Review" if flagged else "Approved",
+        }
+        if flagged:
+            self.flagged_history.append(record)
+        return record
+
+    def add_training_example_and_retrain(self, text: str, label: int):
+        self.texts.append(text)
+        self.labels.append(label)
+        self.model.fit(self.texts, self.labels)
+
+    def save_feedback(self, text: str, predicted: str, actual: str, note: str = ""):
+        entry = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "text": text,
+            "predicted": predicted,
+            "actual": actual,
+            "note": note,
+        }
+        with self.feedback_file.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(entry) + "\n")
+
+    def save_report(self, text: str, platform: str, reason: str, decision: str):
+        report = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "platform": platform,
+            "text": text,
+            "reason": reason,
+            "decision": decision,
+            "sdg_alignment": "SDG 3: Good Health and Well-Being",
+        }
+        with self.reports_file.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(report) + "\n")
+
+
+def print_menu(cfg: ReductionConfig):
+    print("\n" + "=" * 54)
+    print(" HATE SPEECH DETECTION & REDUCTION - INTERACTIVE MENU")
+    print(f" Sensitivity: {cfg.sensitivity.upper()} ({cfg.risk_threshold()}) | Auto-Alert: {cfg.auto_alert}")
+    print("=" * 54)
+    print("1. Scan / Monitor a single post or message")
+    print("2. Run batch sample feed (Twitter/X, Facebook, LinkedIn)")
+    print("3. Customize preferences (sensitivity & auto-alert)")
+    print("4. Review flagged content & make a decision")
+    print("5. Submit user feedback & optionally retrain model")
+    print("6. File a hate speech report / advocacy log")
+    print("7. View educational & SDG 3 well-being resources")
+    print("0. Exit program")
+
+
+def run_interactive_app():
+    app = InteractiveHateSpeechSystem()
+
+    while True:
+        print_menu(app.config)
+        choice = input("Enter choice (0-7): ").strip()
+
+        if choice == "0":
+            print("Exiting interactive program. Stay safe online!")
+            break
+
+        elif choice == "1":
+            platform = input("Platform name (e.g., Twitter/X, Facebook, LinkedIn): ").strip() or "Social Media"
+            text = input("Enter text to analyze: ").strip()
+            if not text:
+                print("Please enter non-empty text.")
+                continue
+            res = app.scan_text(text, platform=platform)
+            print(f"\nResult -> {res['label']} | Confidence: {res['score']} | Threshold: {res['threshold']}")
+            if res["alert"]:
+                print("ALERT TRIGGERED! Potential hate speech detected.")
+            print(f"Recommended Action: {res['action']}")
+
+        elif choice == "2":
+            sample_feed = [
+                ("Twitter/X", "People from that group are subhuman and should be banned"),
+                ("LinkedIn", "Sharing study notes and helping classmates prepare for exams."),
+                ("Facebook", "Go back where you came from, your kind is unwanted"),
+                ("Instagram", "Had a great morning walk and respectful group discussion today."),
+            ]
+            print("\n--- Batch Monitoring Results ---")
+            for idx, (plat, txt) in enumerate(sample_feed, start=1):
+                res = app.scan_text(txt, platform=plat)
+                alert_tag = " [ALERT!]" if res["alert"] else ""
+                print(f"{idx}. [{res['platform']}] {res['label']} ({res['score']}){alert_tag}")
+                print(f"   Text: {res['text']}")
+                print(f"   Action: {res['action']}")
+
+        elif choice == "3":
+            print("\nSensitivity options: strict (0.35), balanced (0.50), lenient (0.70)")
+            sens = input("Enter sensitivity: ").strip().lower()
+            if sens in {"strict", "balanced", "lenient"}:
+                app.config.sensitivity = sens
+            else:
+                print("Invalid sensitivity; keeping current setting.")
+
+            alert_in = input("Enable automatic alerts? (y/n): ").strip().lower()
+            if alert_in in {"y", "yes"}:
+                app.config.auto_alert = True
+            elif alert_in in {"n", "no"}:
+                app.config.auto_alert = False
+
+            print("Updated settings:", asdict(app.config))
+
+        elif choice == "4":
+            if not app.flagged_history:
+                print("\nNo flagged posts in current session yet. Scan some text first.")
+                continue
+            print("\n--- Flagged Posts ---")
+            for i, item in enumerate(app.flagged_history, start=1):
+                print(f"{i}. [{item['platform']}] ({item['score']}) {item['text']} -> {item['decision']}")
+            sel = input("Select item number to review (or Enter to skip): ").strip()
+            if sel.isdigit() and 1 <= int(sel) <= len(app.flagged_history):
+                target = app.flagged_history[int(sel) - 1]
+                print("Decisions: 1 = Remove/Hide, 2 = Escalate to Moderator, 3 = False Positive (Allow)")
+                dec_choice = input("Choose decision (1-3): ").strip()
+                dec_map = {
+                    "1": "Removed / Hidden",
+                    "2": "Escalated to Moderator",
+                    "3": "Marked False Positive (Allowed)",
+                }
+                target["decision"] = dec_map.get(dec_choice, "Reviewed")
+                print(f"Updated decision to: {target['decision']}")
+
+        elif choice == "5":
+            text = input("Enter text for feedback: ").strip()
+            if not text:
+                continue
+            pred_res = app.scan_text(text, platform="Feedback Check")
+            actual_in = input("Actual label ('hate' or 'neutral'): ").strip().lower()
+            note = input("Optional note: ").strip()
+            if actual_in in {"hate", "1", "hate speech"}:
+                actual_label = "Hate Speech"
+                numeric_label = 1
+            elif actual_in in {"neutral", "0"}:
+                actual_label = "Neutral"
+                numeric_label = 0
+            else:
+                print("Invalid label. Use 'hate' or 'neutral'.")
+                continue
+
+            app.save_feedback(text, str(pred_res["label"]), actual_label, note=note)
+            retrain_in = input("Add this example and retrain Decision Tree now? (y/n): ").strip().lower()
+            if retrain_in in {"y", "yes"}:
+                app.add_training_example_and_retrain(text, numeric_label)
+                print("Feedback saved and model retrained!")
+            else:
+                print("Feedback saved to outputs/feedback.jsonl.")
+
+        elif choice == "6":
+            platform = input("Platform where post appeared: ").strip() or "Social Media"
+            text = input("Enter reported text: ").strip()
+            if not text:
+                continue
+            reason = input("Reason (e.g., ethnicity, religion, gender, discrimination): ").strip() or "Hate speech"
+            decision = input("Action taken (e.g., Reported to platform, Escalated): ").strip() or "Reported"
+            app.save_report(text, platform, reason, decision)
+            print("Incident report saved to outputs/reports.jsonl.")
+
+        elif choice == "7":
+            print("\n--- Educational & SDG 3 Well-Being Resources ---")
+            for res in EDUCATIONAL_RESOURCES:
+                print(" •", res)
+
+        else:
+            print("Invalid choice. Please enter a number from 0 to 7.")
+
+
+if __name__ == "__main__":
+    run_interactive_app()
