@@ -1,0 +1,310 @@
+import csv
+import json
+import queue
+import threading
+import time
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+
+@dataclass
+class HeadDetectionConfig:
+    sensitivity: str = "balanced"  # "strict", "balanced", "lenient"
+    auto_alert: bool = True
+    poll_interval_sec: float = 1.5
+
+    def threshold(self) -> float:
+        return {"strict": 0.35, "balanced": 0.50, "lenient": 0.70}.get(
+            self.sensitivity.lower(), 0.50
+        )
+
+
+class PureDecisionTree:
+    """Decision tree classifier from scratch using Gini impurity on numeric features."""
+
+    def __init__(self, max_depth: int = 5, min_samples_split: int = 2):
+        self.max_depth = max_depth
+        self.min_samples_split = min_samples_split
+        self.tree: Optional[dict] = None
+        self.feature_names: List[str] = []
+
+    @staticmethod
+    def _gini(labels: List[int]) -> float:
+        n = len(labels)
+        if n == 0:
+            return 0.0
+        p1 = sum(labels) / n
+        p0 = 1.0 - p1
+        return 1.0 - (p1 * p1 + p0 * p0)
+
+    def _best_split(self, rows: List[Tuple[List[float], int]]) -> Tuple[Optional[int], Optional[float], float]:
+        best_gain = 0.0
+        best_idx = None
+        best_val = None
+        parent_gini = self._gini([y for _, y in rows])
+        n = len(rows)
+        if n < 2:
+            return None, None, 0.0
+
+        num_features = len(rows[0][0])
+        for col in range(num_features):
+            values = sorted({r[0][col] for r in rows})
+            for i in range(len(values) - 1):
+                thresh = (values[i] + values[i + 1]) / 2.0
+                left = [r for r in rows if r[0][col] <= thresh]
+                right = [r for r in rows if r[0][col] > thresh]
+                if not left or not right:
+                    continue
+                gain = parent_gini - (
+                    (len(left) / n) * self._gini([y for _, y in left])
+                    + (len(right) / n) * self._gini([y for _, y in right])
+                )
+                if gain > best_gain:
+                    best_gain = gain
+                    best_idx = col
+                    best_val = thresh
+        return best_idx, best_val, best_gain
+
+    def _build(self, rows: List[Tuple[List[float], int]], depth: int) -> dict:
+        labels = [y for _, y in rows]
+        prob = sum(labels) / len(labels)
+        if (
+            depth >= self.max_depth
+            or len(rows) < self.min_samples_split
+            or self._gini(labels) == 0.0
+        ):
+            return {"leaf": True, "prob": prob}
+
+        col, thresh, gain = self._best_split(rows)
+        if col is None or gain <= 0.0:
+            return {"leaf": True, "prob": prob}
+
+        left = [r for r in rows if r[0][col] <= thresh]
+        right = [r for r in rows if r[0][col] > thresh]
+        return {
+            "leaf": False,
+            "col": col,
+            "thresh": thresh,
+            "left": self._build(left, depth + 1),
+            "right": self._build(right, depth + 1),
+        }
+
+    def fit(self, X: List[List[float]], y: List[int], feature_names: List[str]):
+        self.feature_names = feature_names
+        rows = list(zip(X, y))
+        self.tree = self._build(rows, depth=0)
+
+    def _predict_row(self, feats: List[float], node: dict) -> float:
+        if node["leaf"]:
+            return float(node["prob"])
+        if feats[node["col"]] <= node["thresh"]:
+            return self._predict_row(feats, node["left"])
+        return self._predict_row(feats, node["right"])
+
+    def predict_proba(self, X: List[List[float]]) -> List[float]:
+        if self.tree is None:
+            raise RuntimeError("Model is not trained yet.")
+        return [self._predict_row(row, self.tree) for row in X]
+
+
+def ensure_starter_csv(csv_path: Path):
+    """Creates a small sample CSV with head bounding-box/aspect features if missing."""
+    if csv_path.exists():
+        return
+    sample_rows = [
+        ["width", "height", "aspect_ratio", "edge_density", "has_head"],
+        [80, 90, 0.89, 0.72, 1],
+        [64, 72, 0.89, 0.68, 1],
+        [95, 100, 0.95, 0.75, 1],
+        [52, 60, 0.87, 0.64, 1],
+        [88, 92, 0.96, 0.71, 1],
+        [70, 78, 0.90, 0.66, 1],
+        [240, 45, 5.33, 0.25, 0],
+        [18, 220, 0.08, 0.20, 0],
+        [300, 50, 6.00, 0.18, 0],
+        [25, 190, 0.13, 0.22, 0],
+        [210, 60, 3.50, 0.30, 0],
+        [30, 160, 0.19, 0.27, 0],
+    ]
+    with csv_path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerows(sample_rows)
+
+
+def load_csv_dataset(csv_path: str) -> Tuple[List[List[float]], List[int], List[str]]:
+    """Loads numeric features and binary target (last column) from a CSV file."""
+    path = Path(csv_path)
+    ensure_starter_csv(path)
+
+    with path.open("r", newline="", encoding="utf-8") as f:
+        reader = list(csv.reader(f))
+
+    if len(reader) < 2:
+        raise ValueError(f"CSV '{csv_path}' must contain a header and at least one row.")
+
+    headers = [h.strip() for h in reader[0]]
+    feature_names = headers[:-1]
+    X: List[List[float]] = []
+    y: List[int] = []
+
+    for row in reader[1:]:
+        if not row or len(row) < 2:
+            continue
+        feats = [float(val.strip()) for val in row[:-1]]
+        label = int(float(row[-1].strip()))
+        X.append(feats)
+        y.append(label)
+
+    return X, y, feature_names
+
+
+class BackgroundHeadMonitor:
+    def __init__(self, config: Optional[HeadDetectionConfig] = None, output_dir: str = "outputs"):
+        self.config = config or HeadDetectionConfig()
+        self.output_dir = Path(output_dir)
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.detections_file = self.output_dir / "detections.jsonl"
+
+        self.model = PureDecisionTree(max_depth=5, min_samples_split=2)
+        self.feature_names: List[str] = ["width", "height", "aspect_ratio", "edge_density"]
+        self.queue: "queue.Queue[Dict[str, object]]" = queue.Queue()
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._thread: Optional[threading.Thread] = None
+
+    def train(self, X: List[List[float]], y: List[int], feature_names: List[str]):
+        with self._lock:
+            self.feature_names = feature_names
+            self.model.fit(X, y, feature_names)
+
+    def enqueue_sample(self, features: List[float], source: str = "Manual"):
+        self.queue.put({"features": features, "source": source})
+
+    def detect(self, features: List[float], source: str = "Manual") -> Dict[str, object]:
+        with self._lock:
+            score = self.model.predict_proba([features])[0]
+            thresh = self.config.threshold()
+            detected = score >= thresh
+            alert = bool(detected and self.config.auto_alert)
+
+        record = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "source": source,
+            "features": dict(zip(self.feature_names, features)),
+            "head_prob": round(score, 4),
+            "threshold": thresh,
+            "head_detected": detected,
+            "alert": alert,
+        }
+        with self.detections_file.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(record) + "\n")
+        return record
+
+    def _bg_loop(self):
+        while not self._stop.is_set():
+            worked = False
+            while not self.queue.empty():
+                try:
+                    item = self.queue.get_nowait()
+                except queue.Empty:
+                    break
+                worked = True
+                res = self.detect(item["features"], str(item.get("source", "BG")))
+                tag = "HEAD DETECTED" if res["head_detected"] else "NO HEAD"
+                print(
+                    f"\n[BG {tag} | {res['source']}] prob={res['head_prob']} "
+                    f"(thresh={res['threshold']}) | {res['features']}\nChoice (0-4): ",
+                    end="",
+                    flush=True,
+                )
+                self.queue.task_done()
+            if not worked:
+                time.sleep(self.config.poll_interval_sec)
+
+    def start(self):
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._bg_loop, daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=2.0)
+
+
+def main():
+    csv_file = "dataset.csv"
+    try:
+        X, y, feat_names = load_csv_dataset(csv_file)
+        monitor = BackgroundHeadMonitor(HeadDetectionConfig(sensitivity="balanced", auto_alert=True))
+        monitor.train(X, y, feat_names)
+        monitor.start()
+
+        print(f"Loaded {len(X)} rows from '{csv_file}' with features: {feat_names}")
+        print("Background head detector is RUNNING.")
+
+        # Queue two sample checks right away to test the background worker
+        monitor.enqueue_sample([82.0, 88.0, 0.93, 0.70], source="Sample-1")
+        monitor.enqueue_sample([250.0, 48.0, 5.20, 0.22], source="Sample-2")
+
+        while True:
+            print("\n--- Head Detection Prototype Menu ---")
+            print("1. Test a candidate (enter comma-separated numbers)")
+            print("2. Reload & retrain from CSV")
+            print("3. Change sensitivity (strict / balanced / lenient)")
+            print("4. Show current config")
+            print("0. Exit")
+            try:
+                choice = input("Choice (0-4): ").strip()
+            except EOFError:
+                time.sleep(2.0)
+                continue
+
+            if choice == "0":
+                break
+            elif choice == "1":
+                raw = input(f"Enter {len(feat_names)} values ({', '.join(feat_names)}): ").strip()
+                try:
+                    vals = [float(v.strip()) for v in raw.split(",")]
+                    if len(vals) != len(feat_names):
+                        print(f"Expected {len(feat_names)} values, got {len(vals)}.")
+                        continue
+                    monitor.enqueue_sample(vals, source="Interactive")
+                except ValueError:
+                    print("Please enter valid numbers separated by commas.")
+            elif choice == "2":
+                path_in = input(f"CSV path [{csv_file}]: ").strip() or csv_file
+                X, y, feat_names = load_csv_dataset(path_in)
+                monitor.train(X, y, feat_names)
+                print(f"Retrained on {len(X)} rows from '{path_in}'.")
+            elif choice == "3":
+                lvl = input("Sensitivity (strict / balanced / lenient): ").strip().lower()
+                if lvl in {"strict", "balanced", "lenient"}:
+                    monitor.config.sensitivity = lvl
+                    print(f"Sensitivity set to {lvl} (threshold={monitor.config.threshold()}).")
+                else:
+                    print("Invalid option.")
+            elif choice == "4":
+                print(asdict(monitor.config))
+            else:
+                print("Invalid choice.")
+
+    except Exception as exc:
+        print("\n[ERROR]:", repr(exc))
+        while True:
+            time.sleep(5)
+    finally:
+        print("\nStopping background monitor...")
+        try:
+            monitor.stop()
+        except Exception:
+            pass
+        print("Done.")
+
+
+if __name__ == "__main__":
+    main()
